@@ -2,6 +2,9 @@
 let
   isRke2 = config.libraryofalexandria.cluster.k8sEngine == "rke2";
   isMaster = config.libraryofalexandria.node.type == "master";
+  isSingleNode =
+    config.libraryofalexandria.cluster.masters.count == 1
+    && config.libraryofalexandria.cluster.workers.count == 0;
 in
 {
   environment.etc."rancher/rke2/config.yaml.d/99-protect-node.yaml".text =
@@ -39,6 +42,7 @@ in
               - "eviction-soft=memory.available<750Mi"
               - "eviction-soft-grace-period=memory.available=30s"
           ''
+          + lib.optionalString isSingleNode "  - \"max-pods=200\"\n"
         else
           ''
             kubelet-arg:
