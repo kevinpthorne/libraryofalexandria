@@ -81,15 +81,28 @@ kubectl get secret app-pki-bootstrap-secret -n cert-manager -o jsonpath='{.data.
 # issuer=CN=app-pki-bootstrap-g
 ```
 
-### Step 4: Force Re-sync of `trusted-ca-bundle`
-Prompt `trust-manager` to distribute the new root certificate into `ca-bundle.crt` in every namespace:
+### Step 4: Verify Distribution of `trusted-ca-bundle`
+`trust-manager` watches the root Secret and distributes updates automatically.
+The bundle contains both the root and labelled intermediate CAs; certificate order
+does not identify which CA is current. `openssl x509` reads only the first certificate,
+so using it directly on the bundle can misleadingly display an older intermediate.
 
 ```bash
+# Optional reconciliation nudge
 kubectl annotate bundle trusted-ca-bundle reconcile="$(date +%s)" --overwrite
 
-# Verify default namespace received the new CA in ca-bundle.crt
-kubectl get configmap trusted-ca-bundle -n default -o jsonpath='{.data.ca-bundle\.crt}' | openssl x509 -noout -subject
+# List every certificate in the default namespace's bundle
+kubectl get configmap trusted-ca-bundle -n default -o jsonpath='{.data.ca-bundle\.crt}' \
+  | openssl crl2pkcs7 -nocrl -certfile /dev/stdin \
+  | openssl pkcs7 -print_certs -noout
+# Expected: subject=CN=app-pki-bootstrap-g appears among the certificates,
+# not necessarily first. OpenSSL versions may format subject names differently.
 ```
+
+The new root must be present before proceeding. Older intermediate certificates can
+still appear at this stage; they are explicitly included by the Bundle's labelled
+Secret selector. Do not repeat Step 3 merely because the first certificate is old:
+deleting the root Secret again generates another root keypair, not a bundle refresh.
 
 ### Step 5: Wipe Leaf Secrets Across Namespaces
 Delete existing certificate secrets so `cert-manager` immediately re-issues them under the new root CA:
@@ -112,29 +125,53 @@ kubectl get certificate -A
 Restart application workloads across namespaces so their in-memory TLS listeners reload the renewed certificates:
 
 ```bash
-for ns in observability radar cert-manager matrix gitea mastodon unifi keydb pgedge urls mail speedtest-tracker syncthing archivebox paperless; do
+for ns in observability radar cert-manager matrix gitea mastodon unifi keydb pgedge keycloak immich urls mail speedtest-tracker syncthing archivebox paperless; do
   echo "Restarting workloads in $ns..."
   kubectl rollout restart deployment,statefulset -n "$ns" 2>/dev/null || true
 done
 ```
+
+Restart the entire pod, not just its crashing application container. Immich's
+stunnel sidecar caches its CA and client credentials in memory; a Secret volume
+update or restart of only Immich's main container does not reload that cache.
+Keycloak also converts its database private key into an `emptyDir` during init,
+so a pod restart is needed to regenerate that copy after client-key rotation.
+Wait for the affected rollouts and check application logs before declaring the
+migration complete. Missing ConfigMaps or Secrets can block a replacement pod
+independently of certificate validity.
 
 ---
 
 ## 4. Post-Migration Verification
 
 ```bash
-# 1. Verify Gateway TLS handshake & Issuer
-curl -vk https://grafana.g.loa.internal/login 2>&1 | grep -E "issuer:|HTTP/"
-# Expected: issuer: CN=app-pki-bootstrap-g, HTTP/1.1 200 OK
+(
+set -euo pipefail
+root_ca=$(mktemp)
+trap 'rm -f "$root_ca"' EXIT
+kubectl get secret app-pki-bootstrap-secret -n cert-manager \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d > "$root_ca"
+
+# 1. Verify Gateway TLS against the current root, without disabling verification
+curl --cacert "$root_ca" -sS -o /dev/null -w 'Grafana HTTP %{http_code}\n' \
+  https://grafana.g.loa.internal/login
+# Expected: Grafana HTTP 200. A TLS validation failure must not be ignored.
 
 # 2. Verify Radar MCP
-curl -vk https://cluster.g.loa.internal/mcp -H "Host: localhost" 2>&1 | grep -E "issuer:|HTTP/"
-# Expected: issuer: CN=app-pki-bootstrap-g, HTTP/1.1 405 Method Not Allowed
+curl --cacert "$root_ca" -sS -o /dev/null -w 'Radar HTTP %{http_code}\n' \
+  https://cluster.g.loa.internal/mcp -H "Host: localhost"
+# Expected: Radar HTTP 405. TLS verification remains enabled.
 
 # 3. Check for any failing certificate resources
 kubectl get certificate -A | grep -v "True"
 # Expected: only headers returned
+)
 ```
+
+`Certificate Ready=True` and `Bundle Synced=True` are issuance/distribution checks,
+not proof that a running application has reloaded its trust store. Verify live
+TLS connections as well. Certificates issued by independent CAs (for example,
+Wazuh's root or trust-manager's webhook issuer) are not part of the app-root chain.
 
 ---
 
