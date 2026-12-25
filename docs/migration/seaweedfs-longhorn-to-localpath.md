@@ -140,18 +140,40 @@ for crb in $(kubectl get clusterrolebinding -o name 2>/dev/null | grep -i seawee
   kubectl label "$crb" app.kubernetes.io/managed-by=Helm --overwrite 2>/dev/null || true
 done
 
-# 4. Adopt namespaced resources in seaweedfs-system
-for item in $(kubectl get all,sa,secret,configmap,role,rolebinding -n seaweedfs-system -o name 2>/dev/null || true); do
-  if echo "$item" | grep -q -E "seaweed-cluster|s3"; then
-    rel="seaweedfs-cluster"
-  else
-    rel="seaweedfs-operator"
-  fi
-  kubectl annotate "$item" -n seaweedfs-system meta.helm.sh/release-name="$rel" meta.helm.sh/release-namespace=seaweedfs-system --overwrite 2>/dev/null || true
-  kubectl label "$item" -n seaweedfs-system app.kubernetes.io/managed-by=Helm --overwrite 2>/dev/null || true
+# 4. Adopt cluster-scoped admission webhooks before the Helm install
+# These resources have no namespace, but Helm's release-namespace annotation is required.
+for webhook in \
+  mutatingwebhookconfiguration/seaweedfs-operator-mutating-webhook-configuration \
+  validatingwebhookconfiguration/seaweedfs-operator-validating-webhook-configuration; do
+  kubectl annotate "$webhook" \
+    meta.helm.sh/release-name=seaweedfs-operator \
+    meta.helm.sh/release-namespace=seaweedfs-system --overwrite
+  kubectl label "$webhook" app.kubernetes.io/managed-by=Helm --overwrite
+  kubectl annotate "$webhook" argocd.argoproj.io/tracking-id-
 done
 
-# 5. Adopt Seaweed CR and strip ArgoCD annotations
+# 5. Adopt the operator's namespaced Helm resources only.
+# Do not relabel operator-managed Pods, StatefulSets, ReplicaSets, or PVCs as Helm:
+# their controllers may select app.kubernetes.io/managed-by=seaweedfs-operator.
+for item in $(kubectl get deployment,service,sa,secret,configmap,role,rolebinding \
+  -n seaweedfs-system -l app.kubernetes.io/instance=seaweedfs-operator -o name); do
+  kubectl annotate "$item" -n seaweedfs-system \
+    meta.helm.sh/release-name=seaweedfs-operator \
+    meta.helm.sh/release-namespace=seaweedfs-system --overwrite
+  kubectl label "$item" -n seaweedfs-system app.kubernetes.io/managed-by=Helm --overwrite
+  kubectl annotate "$item" -n seaweedfs-system argocd.argoproj.io/tracking-id-
+done
+
+# 6. The cluster chart owns the HTTPS S3 Service separately.
+if kubectl get service seaweed-cluster-s3-https -n seaweedfs-system >/dev/null 2>&1; then
+  kubectl annotate service seaweed-cluster-s3-https -n seaweedfs-system \
+    meta.helm.sh/release-name=seaweedfs-cluster \
+    meta.helm.sh/release-namespace=seaweedfs-system --overwrite
+  kubectl label service seaweed-cluster-s3-https -n seaweedfs-system app.kubernetes.io/managed-by=Helm --overwrite
+  kubectl annotate service seaweed-cluster-s3-https -n seaweedfs-system argocd.argoproj.io/tracking-id-
+fi
+
+# 7. Adopt Seaweed CR and strip ArgoCD annotations
 if kubectl get seaweed seaweed-cluster -n seaweedfs-system >/dev/null 2>&1; then
   kubectl annotate seaweed seaweed-cluster -n seaweedfs-system argocd.argoproj.io/tracking-id- 2>/dev/null || true
   kubectl annotate seaweed seaweed-cluster -n seaweedfs-system meta.helm.sh/release-name=seaweedfs-cluster meta.helm.sh/release-namespace=seaweedfs-system --overwrite 2>/dev/null || true
@@ -160,6 +182,11 @@ fi
 ```
 > [!NOTE]
 > Adopting these resources into Helm prevents `INSTALLATION FAILED: ... invalid ownership metadata` errors. SeaweedFS storage continues serving files and Immich without interruption. Because Auto-Sync is disabled on `loa-core`, ArgoCD will not re-add the operator.
+
+If Helm reports missing release annotations on a webhook, complete the webhook
+adoption above and let the existing installer Job retry. Do not delete the
+webhooks, CRDs, or PVCs to resolve an ownership error. The migration tool also
+adopts webhooks, but it runs in Step 2, too late to unblock the Step 1 install.
 
 #### Step 1: Deploy NixOS Infrastructure via Colmena (Do Not Push Git)
 From your workstation containing the modified files, deploy the NixOS configuration using Colmena:
@@ -175,7 +202,26 @@ nix run .#apps.aarch64-linux.colmena -- apply --on @cluster=k -v --show-trace
 - Installs `migrate-seaweedfs-to-localpath` onto `master0`.
 - Updates the `Seaweed` CR to request `local-path` (the existing StatefulSets remain running because Kubernetes rejects immutable `volumeClaimTemplates` updates without manual recreation).
 
-#### Step 2: Execute Migration on `master0`
+#### Step 2: Initialize Fresh Storage or Migrate Existing Data
+For a **new cluster with explicitly disposable SeaweedFS data**, do not run the
+backup/copy/restore tool. Complete the operator Helm install first, then:
+
+1. Verify the `Seaweed` CR requests `local-path` for volume and filer storage.
+2. Stop the operator and scale down SeaweedFS's master, volume, filer, and S3
+   workloads. Remove orphaned S3 ReplicaSets as well as orphaned SeaweedFS pods:
+   a leftover ReplicaSet can recreate unwanted pods after deletion.
+3. Delete only the old SeaweedFS Longhorn PVCs. On single-node `g`, these are
+   `mount0-seaweed-cluster-volume-0` and
+   `seaweed-cluster-filer-seaweed-cluster-filer-0`. If StatefulSet claim templates
+   still specify Longhorn, recreate those StatefulSets as well; PVC storage
+   classes and StatefulSet claim templates cannot be changed in place.
+4. Restore the SeaweedFS workloads and operator. Verify the recreated claims are
+   `Bound` on `local-path` and all SeaweedFS components become Ready.
+
+This discards the old SeaweedFS contents. Do not delete other applications'
+Longhorn claims, and do not perform this fresh-storage path when data must survive.
+
+**For existing data that must be preserved**, use the migration procedure below.
 SSH into `master0` and run the migration tool:
 ```bash
 sudo migrate-seaweedfs-to-localpath
