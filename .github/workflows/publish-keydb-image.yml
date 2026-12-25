@@ -32,12 +32,13 @@ jobs:
             extra-platforms = aarch64-linux
             accept-flake-config = true
 
+      # Cache store paths through Nix's binary-cache protocol; avoid merging
+      # SQLite store databases whose schema can change between Nix releases.
       - name: Cache Nix Store
-        uses: nix-community/cache-nix-action@v7
+        uses: DeterminateSystems/magic-nix-cache-action@v15
         with:
-          primary-key: nix-${{ github.workflow }}-${{ runner.os }}-${{ hashFiles('**/*.nix', 'flake.lock') }}
-          restore-prefixes-first-match: |
-            nix-${{ github.workflow }}-${{ runner.os }}-
+          use-gha-cache: true
+          use-flakehub: false
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
