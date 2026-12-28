@@ -19,6 +19,15 @@
     libraryofalexandria.node.platform = "vmware";
     vmware.baseImageSize = 32768;
 
+    # Prevent vmtoolsd from burning CPU polling ephemeral container/CNI interfaces
+    environment.etc."vmware-tools/tools.conf".text = ''
+      [guestinfo]
+      ${lib.optionalString (
+        config.libraryofalexandria.node.interfaces != [ ]
+      ) "primary-nics=${lib.concatStringsSep "," config.libraryofalexandria.node.interfaces}"}
+      exclude-nics=cilium*,lxc*,veth*,docker*,br*,flannel*,cali*,antrea-*,ovs-system,virbr*,cni*,vxlan_sys_*,genev_sys_*,gre_sys_*,stt_sys_*
+    '';
+
     # Fix Virtualbox not finding disk
     boot.initrd.availableKernelModules = [
       "ata_piix"
