@@ -21,8 +21,9 @@ data:
     fabricd=no
     vrrpd=no
     vtysh_enable=yes
+    frr_global_options="--log stdout --log-level info"
     zebra_options="  -A 127.0.0.1 -s 90000000"
-    bgpd_options="   -A 127.0.0.1"
+    bgpd_options="   -A 127.0.0.1{{ range .Values.bgp.listenAddresses }} -l {{ . }}{{ end }}"
 
   vtysh.conf: |
     service integrated-vtysh-config
@@ -31,21 +32,28 @@ data:
     frr version 9.1
     frr defaults traditional
     hostname p2p-vpn-router
-    log syslog informational
+    ! Daemon command-line logging targets container stdout.
     !
     router bgp {{ .Values.bgp.localAS }}
      bgp router-id {{ .Values.bgp.routerId }}
      no bgp ebgp-requires-policy
+     {{- if .Values.bgp.allowMartianNextHop }}
+     bgp allow-martian-nexthop
+     {{- end }}
      
      ! Peer with local Cilium nodes
      neighbor CILIUM peer-group
      neighbor CILIUM remote-as {{ .Values.bgp.ciliumPeerAS }}
+     neighbor CILIUM passive
+     {{- range .Values.bgp.ciliumPeers }}
+     neighbor {{ . }} peer-group CILIUM
+     {{- end }}
      ! If Cilium is in the same AS, FRR acts as a route reflector for it
      {{- if eq (int .Values.bgp.localAS) (int .Values.bgp.ciliumPeerAS) }}
      neighbor CILIUM route-reflector-client
      {{- end }}
      
-     ! Peer with remote P2P VPN gateways over the VPN interface using eBGP
+     ! Remote gateway peers use explicitly reachable VPN or VXLAN inner addresses.
      neighbor P2P_VPN peer-group
      neighbor P2P_VPN remote-as external
      neighbor P2P_VPN bfd
@@ -54,8 +62,9 @@ data:
      neighbor {{ . }} peer-group P2P_VPN
      {{- end }}
      
-     ! Advertise the local cluster CIDRs to the VPN peers
+     ! Explicit origination requires a matching reachable RIB prefix.
      address-family ipv4 unicast
+      neighbor P2P_VPN next-hop-self
       {{- range .Values.bgp.localCIDRs }}
       network {{ . }}
       {{- end }}

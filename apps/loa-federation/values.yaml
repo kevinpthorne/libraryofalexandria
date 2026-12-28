@@ -1,6 +1,12 @@
 argoNamespace: argo-cd
 cluster: {}
 
+# Overrides for the computed p2p-vpn-bgp valuesObject. Maps merge recursively;
+# scalars and lists replace defaults, so advertise: [] disables VPN subnet ads.
+# Existing TLS, credentials, bootstrap peers and direct L3 advertisements remain
+# unchanged unless overridden. See docs/p2p-vpn-bgp-federation.md for VXLAN/BGP.
+p2pGateway: {}
+
 pki:
   rootCAIssuer: app-pki-bootstrap-issuer  # currently implied to be ClusterIssuer
   certManagerNamespace: cert-manager

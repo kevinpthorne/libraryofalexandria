@@ -44,53 +44,33 @@ spec:
               protocol: TCP
     {{- end }}
 
-    # 4. Allow egress to the bootstrap peers (P2P encapsulation on port 4001)
-    {{- $fqdns := list }}
-    {{- $cidrs := list }}
+    # 4. Bootstrap ACLs use the REMOTE transport/port from each multiaddress,
+    # not this gateway's local listener port. Dynamic/direct candidates and
+    # multiaddresses without a fixed IP/DNS TCP/UDP endpoint need extraEgress.
     {{- range .Values.p2pVpn.bootstrapPeers }}
-      {{- $parts := splitList "/" . }}
-      {{- if ge (len $parts) 3 }}
-        {{- $proto := index $parts 1 }}
-        {{- $host := index $parts 2 }}
-        {{- if or (eq $proto "dns4") (eq $proto "dns6") (eq $proto "dns") }}
-          {{- if not (has $host $fqdns) }}
-            {{- $fqdns = append $fqdns $host }}
-          {{- end }}
-        {{- else if or (eq $proto "ip4") (eq $proto "ip6") }}
-          {{- $cidr := printf "%s/32" $host }}
-          {{- if not (has $cidr $cidrs) }}
-            {{- $cidrs = append $cidrs $cidr }}
-          {{- end }}
-        {{- end }}
-      {{- end }}
+    {{- $parts := splitList "/" . }}
+    {{- if ge (len $parts) 5 }}
+    {{- $addressType := index $parts 1 }}
+    {{- $host := index $parts 2 }}
+    {{- $transport := index $parts 3 }}
+    {{- $port := index $parts 4 }}
+    {{- if and (or (eq $addressType "ip4") (eq $addressType "ip6") (eq $addressType "dns") (eq $addressType "dns4") (eq $addressType "dns6")) (or (eq $transport "tcp") (eq $transport "udp")) }}
+    {{- if or (not (regexMatch "^[1-9][0-9]*$" $port)) (gt (int $port) 65535) }}
+    {{- fail "bootstrap TCP/UDP port must be between 1 and 65535" }}
     {{- end }}
-
-    {{- if $fqdns }}
-    # Egress to DNS-based bootstrap peers
+    {{- if or (eq $addressType "dns") (eq $addressType "dns4") (eq $addressType "dns6") }}
     - toFQDNs:
-      {{- range $fqdns }}
-        - matchName: "{{ . }}"
-      {{- end }}
-      toPorts:
-        - ports:
-            - port: "{{ $.Values.p2pVpn.p2pPort }}"
-              protocol: TCP
-            - port: "{{ $.Values.p2pVpn.p2pPort }}"
-              protocol: UDP
-    {{- end }}
-
-    {{- if $cidrs }}
-    # Egress to IP-based bootstrap peers
+        - matchName: {{ $host | quote }}
+    {{- else }}
     - toCIDR:
-      {{- range $cidrs }}
-        - "{{ . }}"
-      {{- end }}
+        - {{ printf "%s/%s" $host (ternary "128" "32" (eq $addressType "ip6")) | quote }}
+    {{- end }}
       toPorts:
         - ports:
-            - port: "{{ $.Values.p2pVpn.p2pPort }}"
-              protocol: TCP
-            - port: "{{ $.Values.p2pVpn.p2pPort }}"
-              protocol: UDP
+            - port: {{ $port | quote }}
+              protocol: {{ upper $transport }}
+    {{- end }}
+    {{- end }}
     {{- end }}
 
     {{- if .Values.networkPolicy.extraEgress }}

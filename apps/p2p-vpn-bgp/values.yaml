@@ -1,9 +1,28 @@
 replicaCount: 1
 
+# Explicit opt-in: FRR programs the node FIB only when it shares the node namespace.
+# Existing Cilium/ClusterMesh installation and node forwarding remain external.
+hostNetwork: false
+
+network:
+  startupTimeoutSeconds: 90
+
+# Optional Ethernet overlay over mesh VIPs, allowing FRR (not VPN advertisements)
+# to own remote-prefix reachability. Peers need not be online during startup.
+vxlan:
+  enabled: false
+  interface: pv-vxlan42
+  id: 42
+  port: 4789
+  mtu: 1350
+  address: ""
+  remoteVirtualIPs: []
+
 image:
   repository: ghcr.io/kevinpthorne/p2p-vpn
   pullPolicy: IfNotPresent
-  tag: "latest"
+  # Published from the verified daemon source; supports the opt-in NAT setting.
+  tag: "c0863b478b0e298ab4e80f01900cfa6071f3fc63"
 
 frr:
   image:
@@ -16,12 +35,19 @@ p2pVpn:
   dataKeySecretKey: "token"
   generateDataKey: false
   webUITlsSecretName: ""
+  # Empty selects loopback in host-network mode, otherwise all Pod interfaces.
+  # The control API has no authentication; exposing it requires external controls.
+  guiHost: ""
   address: "10.255.255.1/24"  # Override per cluster
+  tunInterface: tun0
   p2pPort: 4001 # The internal container port for libp2p traffic
   isBootstrapPeer: false # Set to true to expose the p2pPort via a LoadBalancer Service
   # bootstrapPeers is an array of multiaddrs
   bootstrapPeers: []
-  logLevel: "debug"
+  # Distinct from BGP origination. Leave empty in source-preserving VXLAN/BGP mode.
+  advertise: []
+  # Linux L3 gateway SNAT only; requires advertisements and does not enable forwarding.
+  masquerade: false
   cluster: "loa-vpn"
   identitySecretName: "p2p-vpn-identity"
   identitySecretKey: "identity.key"
@@ -34,15 +60,26 @@ bgp:
   localAS: 65001 # Override with 65000 + clusterID
   ciliumPeerAS: 65000 # The AS of your local Cilium nodes
   routerId: "10.255.255.1" # Typically the p2p-vpn address without subnet mask
+  # Concrete source addresses of already configured Cilium BGP speakers.
+  ciliumPeers: []
+  # Empty retains FRR's wildcard listener; restrict explicitly for host networking.
+  listenAddresses: []
+  # Optional owned /32 loopback listener addresses; does not configure Cilium.
+  localAddresses: []
+  # Explicit colocation-only workaround for a Cilium next hop local to FRR.
+  # Requires hostNetwork and restricted listeners; never a general security default.
+  allowMartianNextHop: false
   
-  # localCIDRs are the local cluster's subnets (e.g. Pod and Service CIDRs) 
-  # to advertise to the remote p2p-vpn peers.
-  localCIDRs: [] 
+  # Optional explicit origination; each prefix must already be reachable in FRR's RIB.
+  # Cilium BGP can advertise real node allocations instead.
+  localCIDRs: []
   
-  # vpnPeers are the IPs of the other clusters' p2p-vpn gateways on the VPN subnet (e.g. 10.255.255.2)
+  # Reachable remote BGP addresses: VXLAN inner IPs when vxlan.enabled=true.
   vpnPeers: []
 
 persistence:
+  # Generated identity uses the existing PVC. An identity Secret uses per-Pod
+  # emptyDir runtime/profile state instead, preserving the StatefulSet PVC contract.
   enabled: true
   storageClass: ""
   size: 100Mi
@@ -52,6 +89,8 @@ tolerations: []
 affinity: {}
 
 networkPolicy:
+  # Pod CNP does not protect hostNetwork Pods. Disable explicitly in host mode
+  # and use the existing host firewall / routing policy instead.
   enabled: true
   # extraEgress allows adding custom egress rules to the CiliumNetworkPolicy
   # e.g., to allow access to specific databases or internal services like Keycloak, KeyDB, etc.
