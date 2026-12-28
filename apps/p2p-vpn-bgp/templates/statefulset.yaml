@@ -1,3 +1,4 @@
+{{- include "p2p-vpn-bgp.validate" . }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -10,32 +11,62 @@ spec:
   serviceName: "p2p-vpn"
   template:
     metadata:
+      annotations:
+        checksum/frr-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/network-config: {{ include (print $.Template.BasePath "/network-configmap.yaml") . | sha256sum }}
       labels:
         app: p2p-vpn
     spec:
+      hostNetwork: {{ .Values.hostNetwork }}
+      {{- if .Values.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      initContainers:
+        - name: frr-config-copy
+          image: "{{ .Values.frr.image.repository }}:{{ .Values.frr.image.tag }}"
+          imagePullPolicy: {{ .Values.frr.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cp /config-source/daemons /config-source/frr.conf /config-source/vtysh.conf /etc/frr/
+              chown -R frr:frr /etc/frr /var/run/frr
+              chmod 0750 /etc/frr /var/run/frr
+              chmod 0640 /etc/frr/daemons /etc/frr/frr.conf /etc/frr/vtysh.conf
+          volumeMounts:
+            - name: frr-config-source
+              mountPath: /config-source
+              readOnly: true
+            - name: frr-config
+              mountPath: /etc/frr
+            - name: frr-sockets
+              mountPath: /var/run/frr
       containers:
         - name: p2p-vpn
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "-port={{ .Values.p2pVpn.p2pPort }}"
+            - "-data-dir=/var/lib/p2p-vpn"
+            - "-no-browser"
           securityContext:
             privileged: true
           env:
             - name: P2P_VPN_MODE
               value: "endpoint"
-            - name: P2P_VPN_PORT
-              value: {{ .Values.p2pVpn.p2pPort | quote }}
+            - name: P2P_VPN_GUI_HOST
+              value: {{ .Values.p2pVpn.guiHost | default (ternary "127.0.0.1" "0.0.0.0" .Values.hostNetwork) | quote }}
             - name: P2P_VPN_CLUSTER
               value: {{ .Values.p2pVpn.cluster | quote }}
             - name: P2P_VPN_TUN_IP
               value: {{ .Values.p2pVpn.address | quote }}
             {{- if .Values.p2pVpn.bootstrapPeers }}
-            - name: P2P_VPN_RELAY
+            - name: P2P_VPN_RELAYS
               value: {{ join "," .Values.p2pVpn.bootstrapPeers | quote }}
             {{- end }}
-            {{- if .Values.bgp.localCIDRs }}
             - name: P2P_VPN_ADVERTISE
-              value: {{ join "," .Values.bgp.localCIDRs | quote }}
-            {{- end }}
+              value: {{ join "," .Values.p2pVpn.advertise | quote }}
+            - name: P2P_VPN_MASQUERADE
+              value: {{ .Values.p2pVpn.masquerade | quote }}
             - name: P2P_VPN_DATAKEY
               value: "/etc/p2p-vpn/data/{{ .Values.p2pVpn.dataKeySecretKey | default "token" }}"
             {{- if .Values.p2pVpn.identitySecretName }}
@@ -83,10 +114,9 @@ spec:
             - name: identity-volume
               mountPath: /etc/p2p-vpn/identity
               readOnly: true
-            {{- else }}
+            {{- end }}
             - name: p2p-vpn-data
               mountPath: /var/lib/p2p-vpn
-            {{- end }}
             {{- if .Values.p2pVpn.configMapName }}
             - name: config-volume
               mountPath: /etc/p2p-vpn/config
@@ -103,6 +133,51 @@ spec:
         - name: frr
           image: "{{ .Values.frr.image.repository }}:{{ .Values.frr.image.tag }}"
           imagePullPolicy: {{ .Values.frr.image.pullPolicy }}
+          command: ["/sbin/tini", "-g", "--", "/bin/sh", "/etc/p2p-vpn-network/start.sh"]
+          env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: P2PVPN_TUN_INTERFACE
+              value: {{ .Values.p2pVpn.tunInterface | quote }}
+            - name: P2PVPN_VIP
+              value: {{ index (splitList "/" .Values.p2pVpn.address) 0 | quote }}
+            - name: P2PVPN_STARTUP_TIMEOUT
+              value: {{ .Values.network.startupTimeoutSeconds | quote }}
+            - name: P2PVPN_LOCAL_ADDRESSES
+              value: {{ join " " .Values.bgp.localAddresses | quote }}
+            - name: P2PVPN_VXLAN_ENABLED
+              value: {{ .Values.vxlan.enabled | quote }}
+            - name: P2PVPN_VXLAN_INTERFACE
+              value: {{ .Values.vxlan.interface | quote }}
+            - name: P2PVPN_VXLAN_ID
+              value: {{ .Values.vxlan.id | quote }}
+            - name: P2PVPN_VXLAN_PORT
+              value: {{ .Values.vxlan.port | quote }}
+            - name: P2PVPN_VXLAN_MTU
+              value: {{ .Values.vxlan.mtu | quote }}
+            - name: P2PVPN_VXLAN_ADDRESS
+              value: {{ .Values.vxlan.address | quote }}
+            - name: P2PVPN_VXLAN_PEERS
+              value: {{ join " " .Values.vxlan.remoteVirtualIPs | quote }}
+          startupProbe:
+            exec:
+              command: ["/bin/sh", "-ec", "/bin/sh /etc/p2p-vpn-network/start.sh --check && vtysh -c 'show bgp summary json' >/dev/null"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: {{ add (div (add (int .Values.network.startupTimeoutSeconds) 4) 5) 6 }}
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-ec", "/bin/sh /etc/p2p-vpn-network/start.sh --check && vtysh -c 'show bgp summary json' >/dev/null"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/etc/p2p-vpn-network/start.sh", "--check"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
           securityContext:
             capabilities:
               add: ["NET_ADMIN", "NET_RAW", "SYS_ADMIN"]
@@ -111,6 +186,11 @@ spec:
               mountPath: /etc/frr
             - name: frr-sockets
               mountPath: /var/run/frr
+            - name: network-config
+              mountPath: /etc/p2p-vpn-network
+              readOnly: true
+            - name: network-state
+              mountPath: /run/p2p-vpn-network
         {{- if eq (include "p2p-vpn-bgp.metricsEnabled" .) "true" }}
         - name: frr-exporter
           image: "{{ .Values.metrics.image.repository }}:{{ .Values.metrics.image.tag }}"
@@ -148,8 +228,15 @@ spec:
             name: p2p-vpn-bgp-exporter-web-config
         {{- end }}
         - name: frr-config
+          emptyDir: {}
+        - name: frr-config-source
           configMap:
             name: p2p-vpn-frr-config
+        - name: network-config
+          configMap:
+            name: p2p-vpn-network
+        - name: network-state
+          emptyDir: {}
         - name: tun
           hostPath:
             path: /dev/net/tun
@@ -166,11 +253,10 @@ spec:
             items:
               - key: {{ .Values.p2pVpn.identitySecretKey | default "identity.key" }}
                 path: {{ .Values.p2pVpn.identitySecretKey | default "identity.key" }}
-        {{- else }}
-        {{- if not .Values.persistence.enabled }}
+        {{- end }}
+        {{- if or .Values.p2pVpn.identitySecretName (not .Values.persistence.enabled) }}
         - name: p2p-vpn-data
           emptyDir: {}
-        {{- end }}
         {{- end }}
         {{- if .Values.p2pVpn.configMapName }}
         - name: config-volume

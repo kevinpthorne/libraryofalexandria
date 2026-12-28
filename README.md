@@ -18,14 +18,14 @@ The deployment relies on several key technologies:
 
 ## Multi-Cluster Federation
 
-The Library of Alexandria optionally connects independent, geographically distributed Kubernetes clusters into a unified mesh without relying on centralized VPN controllers or static routing tables.
+The Library of Alexandria optionally connects independent, geographically distributed Kubernetes clusters through a peer-to-peer IPv4 gateway. Cilium and, where required, ClusterMesh are existing prerequisites; the gateway chart does not install them or configure a node-wide forwarding fabric.
 
 ### How Federation Works
 
-1. **Decentralized Layer 3 Overlay (`p2p-vpn`)**: Each cluster runs a gateway pod containing `p2p-vpn`, a custom `libp2p`-based peer-to-peer VPN. The gateway joins a private DHT over a dedicated VPN subnet (`10.255.255.0/24`), seamlessly performing NAT traversal across residential networks. Cryptographic security is maintained via ML-DSA-87 signatures issued by a central CA (`ca.pub`), node identity keys (`identity.key`), and a strict Peer ID whitelist.
-2. **Dynamic BGP Mesh (FRR Sidecar)**: Running alongside `p2p-vpn` in the gateway pod is an **FRR (Free Range Routing)** sidecar executing eBGP across the P2P overlay. Each cluster operates with its own Autonomous System Number (ASN derived from its Cluster ID) and advertises its local Pod and Service CIDRs into the mesh automatically without requiring manual route management for remote peers.
-3. **eBPF Datapath Integration (Cilium BGP Control Plane)**: The FRR sidecar establishes an internal BGP peering session with Cilium's BGP Control Plane on each node. Cilium receives the remote cluster routes from FRR and programs the host eBPF datapath on every node to route cross-cluster traffic directly to the local `p2p-vpn` gateway.
-4. **Global Anycast & Active-Standby Services**: With Layer 3 connectivity established, Cilium Cluster Mesh annotations (`io.cilium/global-service: "true"`) enable global Anycast load balancing across clusters, as well as automatic active-standby failover for stateful workloads without split-brain scenarios.
+1. **Decentralized Layer 3 Overlay (`p2p-vpn`)**: Each cluster runs a gateway pod containing a `libp2p`-based VPN. Unique mesh virtual IPs provide encrypted peer transport using the existing shared data key, signed identities, CA trust, and Peer ID allow-list. Connectivity across residential NATs depends on reachable peers/relays and the underlay.
+2. **Dynamic BGP Mesh (FRR Sidecar)**: FRR exchanges routes with remote gateways and installs selected routes into its own network namespace. VPN subnet advertisements (`p2pVpn.advertise`) and FRR origination (`bgp.localCIDRs`) are separate controls. The federation consumer preserves its direct L3 Pod/Service advertisements by default and exposes `p2pGateway: {}` for explicit overrides.
+3. **Cilium Advertisements and Actual Forwarding**: Cilium BGP advertises local prefixes to FRR; it does **not** learn remote routes into the node datapath. The optional host-network/VIP-only/VXLAN topology lets FRR program the selected gateway node's FIB, not every worker's. Existing node-fabric transit and return routes are still required. Source-preserving operation keeps `p2pVpn.masquerade: false`.
+4. **Existing ClusterMesh Services**: Cross-cluster service discovery/load balancing requires an already configured ClusterMesh control plane and working node/pod reachability. Global-Service annotations are not public anycast, single-writer election, automatic standby promotion, or split-brain prevention; stateful workloads still require application-level replication and fencing.
 5. **Multi-Master Relational & Cache Replication (pgEdge & KeyDB)**:
    - **pgEdge (Spock)**: Enables multi-master active-active PostgreSQL database replication over the `p2p-vpn` overlay. By utilizing logical replication (`wal_level: logical`, `track_commit_timestamp: on`), applications read and write locally with minimal latency while maintaining synchronized relational data across clusters.
    - **KeyDB**: Serves as an active-active multi-master distributed key-value cache and session store across clusters. Communicating over TLS-encrypted mesh links, KeyDB synchronizes user sessions, rate limits, and ephemeral data in real time across nodes.
@@ -34,14 +34,14 @@ The Library of Alexandria optionally connects independent, geographically distri
    - Dedicated `weed filer.sync` containers run over TLS to continuously replicate shared directories and S3 buckets (e.g. Immich media, Gitea storage, Paperless documents, Stalwart mail, and Loki logs) between cluster filers.
 7. **Edge Ingress & Public Routing (Cloudflare Tunnels)**: To expose HTTP/HTTPS workloads publicly without revealing residential IP addresses or requiring public BGP Anycast allocations, clusters deploy **Cloudflare Tunnels (`cloudflared`)**. Outbound-only tunnels connect each cluster to Cloudflare's edge, allowing Cloudflare's global network to automatically route users to the nearest healthy cluster.
 
-For full architectural diagrams, key generation steps, and configuration details, see the **[P2P VPN & BGP Federation Documentation](docs/p2p-vpn-bgp-federation.md)**.
+For route-ownership modes, concrete Cilium peers, operator-supplied VXLAN/host-network overrides, MTU and forwarding prerequisites, and the one-node test's limits, see the **[P2P VPN & BGP Federation Documentation](docs/p2p-vpn-bgp-federation.md)**. Host networking changes the security boundary: explicitly disable the Pod-only policy only with existing host-firewall controls, and keep the privileged GUI/API loopback-bound unless separately authenticated and protected.
 
 ## Documentation
 
 All project documentation is accessible via the **[Documentation Index](docs/index.md)** (or [`docs/README.md`](docs/README.md) for GitHub directory browsing):
 
 ### Architecture & Networking
-* **[P2P VPN & BGP Federation Architecture](docs/p2p-vpn-bgp-federation.md)** — Multi-cluster L3 overlay, eBGP dynamic routing with FRR, and Cilium eBPF integration.
+* **[P2P VPN & BGP Federation Architecture](docs/p2p-vpn-bgp-federation.md)** — IPv4 transport, FRR routing, Cilium advertisement boundaries, and existing ClusterMesh prerequisites.
 * **[DNS Tools Architecture & Guide](docs/dns-tools.md)** — Dual-DNS strategy using internal PowerDNS (`hostdns`) and public Cloudflare Dynamic DNS (`cloudflare-externaldns`).
 
 ### Applications & Services

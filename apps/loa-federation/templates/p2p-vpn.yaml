@@ -1,3 +1,26 @@
+{{- $localCIDRs := list .Values.cluster.serviceCidr .Values.cluster.clusterCidr -}}
+{{- $extraEgress := list -}}
+{{- range $namespace := list "keycloak" .Values.keydb.namespace .Values.pgedge.namespace "seaweedfs-system" -}}
+{{- $extraEgress = append $extraEgress (dict "toEndpoints" (list (dict "matchLabels" (dict "k8s:io.kubernetes.pod.namespace" $namespace)))) -}}
+{{- end -}}
+{{- $gatewayDefaults := dict
+  "networkPolicy" (dict "extraEgress" $extraEgress)
+  "p2pVpn" (dict
+    "webUITlsSecretName" "p2p-vpn-web-tls"
+    "generateDataKey" false
+    "address" .Values.cluster.p2pVpnAddress
+    "isBootstrapPeer" .Values.cluster.federationBootstrap.isBootstrapPeer
+    "bootstrapPeers" (.Values.cluster.federationBootstrap.peers | default (list))
+    "advertise" $localCIDRs
+    "masquerade" false)
+  "bgp" (dict
+    "localAS" .Values.cluster.localAS
+    "routerId" .Values.cluster.federationBorderRouterIp
+    "localCIDRs" $localCIDRs
+    "vpnPeers" (.Values.cluster.vpnPeers | default (list)))
+  "metrics" (dict "tls" (dict "secretName" "p2p-vpn-web-tls"))
+-}}
+{{- $gatewayValues := mustMergeOverwrite (deepCopy $gatewayDefaults) (deepCopy (.Values.p2pGateway | default (dict))) -}}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -12,50 +35,7 @@ spec:
     helm:
       releaseName: federation-p2p-vpn
       valuesObject:
-        networkPolicy:
-          extraEgress:
-            - toEndpoints:
-                - matchLabels:
-                    k8s:io.kubernetes.pod.namespace: keycloak
-            - toEndpoints:
-                - matchLabels:
-                    k8s:io.kubernetes.pod.namespace: {{ .Values.keydb.namespace }}
-            - toEndpoints:
-                - matchLabels:
-                    k8s:io.kubernetes.pod.namespace: {{ .Values.pgedge.namespace }}
-            - toEndpoints:
-                - matchLabels:
-                    k8s:io.kubernetes.pod.namespace: seaweedfs-system
-        p2pVpn:
-          webUITlsSecretName: "p2p-vpn-web-tls"
-          generateDataKey: false # Delivered via Colmena and installed via p2p-vpn-secret-install
-          address: {{ .Values.cluster.p2pVpnAddress }}
-          isBootstrapPeer: {{ .Values.cluster.federationBootstrap.isBootstrapPeer }}
-          bootstrapPeers:
-            {{- if .Values.cluster.federationBootstrap.peers }}
-            {{- range .Values.cluster.federationBootstrap.peers }}
-            - {{ . | quote }}
-            {{- end }}
-            {{- else }}
-            []
-            {{- end }}
-        bgp:
-          localAS: {{ .Values.cluster.localAS }}
-          routerId: {{ .Values.cluster.federationBorderRouterIp }}
-          localCIDRs:
-            - {{ .Values.cluster.serviceCidr }}
-            - {{ .Values.cluster.clusterCidr }}
-          vpnPeers:
-            {{- if .Values.cluster.vpnPeers }}
-            {{- range .Values.cluster.vpnPeers }}
-            - {{ . | quote }}
-            {{- end }}
-            {{- else }}
-            []
-            {{- end }}
-        metrics:
-          tls:
-            secretName: "p2p-vpn-web-tls"
+        {{- toYaml $gatewayValues | nindent 8 }}
   destination:
     server: https://kubernetes.default.svc
     namespace: kube-system
