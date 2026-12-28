@@ -27,13 +27,16 @@
         values = lib2.deepMerge [
           {
             global.domain = "argocd.${config.libraryofalexandria.cluster.name}.loa.internal";
-            configs.params."reconcile\.timeout" = "300s";
-
-            controller = {
-              statusProcessors = 10;
-              operationProcessors = 5;
+            configs = {
+              cm = {
+                "timeout.reconciliation" = "300s";
+                "timeout.reconciliation.jitter" = "60s";
+              };
+              params = {
+                "controller.status.processors" = "10";
+                "controller.operation.processors" = "5";
+              };
             };
-
           }
           config.libraryofalexandria.control-plane.argocd.values
         ];
