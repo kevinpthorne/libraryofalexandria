@@ -1,3 +1,8 @@
+{{- $cluster := .Values.cluster | default dict -}}
+{{- $masters := dig "masters" "count" 1 $cluster | int -}}
+{{- $workers := dig "workers" "count" 0 $cluster | int -}}
+{{- $nodeCount := add $masters $workers -}}
+{{- $replicas := ternary 2 1 (gt $nodeCount 1) -}}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -11,6 +16,7 @@ spec:
     targetRevision: HEAD
     helm:
       valuesObject:
+        replicaCount: {{ $replicas }}
         cloudflare:
           tunnelKeySecret: {{ .Values.cloudflared.tunnelKeySecret | quote }}
           tunnelKeySecretKey: {{ .Values.cloudflared.tunnelKeySecretKey | quote }}
