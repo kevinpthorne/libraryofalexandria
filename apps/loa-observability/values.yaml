@@ -165,3 +165,5 @@ loki:
 
 alloy:
   enabled: true
+
+cluster: {}

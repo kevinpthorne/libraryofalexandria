@@ -1,3 +1,8 @@
+{{- $cluster := .Values.cluster | default dict -}}
+{{- $masters := dig "masters" "count" 1 $cluster | int -}}
+{{- $workers := dig "workers" "count" 0 $cluster | int -}}
+{{- $nodeCount := add $masters $workers -}}
+{{- $vmReplicas := ternary 2 1 (gt $nodeCount 1) -}}
 ---
 # VICTORIA METRICS HA CLUSTER
 apiVersion: argoproj.io/v1alpha1
@@ -22,9 +27,9 @@ spec:
           enabled: true
           spec:
             retentionPeriod: "14d"
-            replicationFactor: 2
+            replicationFactor: {{ $vmReplicas }}
             vmstorage:
-              replicaCount: 2
+              replicaCount: {{ $vmReplicas }}
               storageDataPath: /vm-data
               extraArgs:
                 dedup.minScrapeInterval: "20s"
@@ -38,7 +43,7 @@ spec:
             vmselect:
               enabled: true
               port: "8481"
-              replicaCount: 2
+              replicaCount: {{ $vmReplicas }}
               cacheMountPath: /select-cache
               storage: null
               extraArgs:
@@ -46,15 +51,15 @@ spec:
             vminsert:
               enabled: true
               port: "8480"
-              replicaCount: 2
+              replicaCount: {{ $vmReplicas }}
         vmagent:
           enabled: true
           spec:
-            replicaCount: 2
+            replicaCount: {{ $vmReplicas }}
             selectAllByDefault: true
             scrapeInterval: 20s
             externalLabels:
-              cluster: "{{ .Values.cluster.name | default "k" }}"
+              cluster: "{{ $cluster.name | default "k" }}"
             extraArgs:
               promscrape.streamParse: "true"
             inlineRelabelConfig:
@@ -76,7 +81,7 @@ spec:
         vmalert:
           enabled: true
           spec:
-            replicaCount: 2
+            replicaCount: {{ $vmReplicas }}
             selectAllByDefault: true
             notifier:
               url: "http://prometheus-stack-kube-prom-alertmanager.observability.svc:9093"
